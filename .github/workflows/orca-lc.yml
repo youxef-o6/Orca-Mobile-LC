@@ -3,7 +3,8 @@
 name: Orca LC iPhone
 on:
   workflow_dispatch:
-
+  schedule:
+    - cron: '21 6 * * 1'
 permissions:
   contents: read
   actions: read
@@ -12,6 +13,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   resolve:
+    if: github.event_name != 'schedule' || vars.LC_AUTO_BUILD == 'true'
     runs-on: ubuntu-latest
     outputs:
       rev: ${{ steps.version.outputs.rev }}
@@ -187,6 +189,62 @@ jobs:
           (out/'Creality'/path).write_text(json.dumps(profile,indent=2))
           manifest['machine_list'].append(dict(name=profile['name'],sub_path=path))
           index.write_text(json.dumps(manifest,indent=2))
+          edit(app/'app.config.ts',"scheme: beta ? 'orcaslicer-beta' : 'orcaslicer'","scheme: beta ? 'orcaslicer-beta' : 'orcalc'")
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test offline profiles and sync retries
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs'
+          import {stripTypeScriptTypes} from 'node:module'
+          import assert from 'node:assert/strict'
+          const dir='new/mobile/apps/orca/lib/'
+          const src=fs.readFileSync(dir+'cloud/sync.ts','utf8').replace(/^import .*$/gm,'').replace(/^export /gm,'')
+          let status='', online=false, pulls=0, missing=false, id=''
+          const store={setStatus:s=>status=s,markSynced:()=>status='done'}
+          const api={pull:async()=>{pulls++;return {upserts:[{}]}}}
+          const session={cloudPendingDeletes:()=>[],cloudDirtyPresets:()=>[],cloudApplyPull:async()=>({error:'',unresolved:missing?[{name:'Ender',vendorHint:'',inherits:''}]:[]})}
+          const [register,sync]=new Function('Network','useCloudStore','storedCloudUserId','cloudApi',stripTypeScriptTypes(src)+'\nreturn [registerSyncContext,syncNow]')({getNetworkStateAsync:async()=>({isInternetReachable:online})},{getState:()=>store},()=>id,api)
+          await sync();assert.equal(status,'error')
+          id='test';register({session})
+          await sync();assert.equal(status,'offline')
+          online=true;missing=true
+          await sync();assert.equal(status,'error')
+          missing=false;await Promise.all([sync(),sync()]);assert.equal(status,'done')
+          assert.equal(pulls,2)
+          console.log('PASS auth, offline retry, missing parent, reconnect, deduplication')
+          const fsSrc=stripTypeScriptTypes(fs.readFileSync(dir+'profiles.ts','utf8').replace(/^import .*$/gm,'').replace(/^export /gm,''))
+          const temp=fs.mkdtempSync('/tmp/orcatest-')
+          const path=(...a)=>a.map(v=>v.path||v).join('/')
+          class Directory{
+           constructor(...args){this.path=path(...args)}
+           get exists(){return fs.existsSync(this.path)}
+           create(){fs.mkdirSync(this.path,{recursive:true})}
+           copy(to){fs.cpSync(this.path,to.path,{recursive:true})}
+           delete(){fs.rmSync(this.path,{recursive:true})}
+           list(){return fs.readdirSync(this.path).map(v=>new File(this,v))}
+          }
+          class File extends Directory{
+           textSync(){return fs.readFileSync(this.path,'utf8')}
+           get name(){return this.path.split('/').pop()}
+          }
+          const p=new Function('Directory','File','Paths','fetch',fsSrc+'\nreturn {ensureDirectories,hasPrinterModelFiles,availablePrinters,dataDirectory,installVendor,profilesDirectory}')(
+           Directory,File,{bundle:'new',document:temp},()=>{throw Error('offline')})
+          p.ensureDirectories()
+          let models=await p.availablePrinters()
+          assert.ok(models.length>=400)
+          for(const model of ['Creality Ender-3 S1 Pro','Creality Ender-3 S1 Plus'])assert.ok(p.hasPrinterModelFiles('Creality',model))
+          let data=path(p.dataDirectory(),'printers.json')
+          fs.writeFileSync(data,'KEEP')
+          fs.unlinkSync(path(p.profilesDirectory(),'Creality.json'))
+          p.ensureDirectories()
+          await p.installVendor('Creality')
+          assert.equal(fs.readFileSync(data,'utf8'),'KEEP')
+          assert.ok(p.hasPrinterModelFiles('Creality','Creality Ender-3 S1 Pro'))
+          fs.rmSync(temp,{recursive:true})
+          console.log('PASS offline models, Creality install, repair, persistent printers file')
+          JS
       - name: Tools
         run: |
           xcodebuild -version
