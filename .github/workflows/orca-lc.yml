@@ -96,6 +96,13 @@ jobs:
             if str(p) in ('CMakeLists.txt','deps/CMakeLists.txt','deps/OpenCV/OpenCV.cmake','src/libslic3r/CMakeLists.txt'):args+=['--ours']
             c.write_bytes(subprocess.check_output([*args,a,b,c]))
            else: raise RuntimeError(f'Upstream removed {p}')
+          # 2.5.5 disables FreeType in OCCT. Exclude obsolete mobile-fork lookups and links.
+          edit(root/'CMakeLists.txt','find_package(Freetype REQUIRED)','# OCCT is built without FreeType')
+          libcm=root/'src/libslic3r/CMakeLists.txt'
+          cm=libcm.read_text()
+          begin=cm.index("if(NOT WIN32)\n    # OCCT's static targets name FreeType")
+          end=cm.index('\nif (APPLE)\n    find_library(FOUNDATION',begin)
+          libcm.write_text(cm[:begin]+cm[end:])
           (root/'src/mobile/upstream-commit.txt').write_text(commit+'\n')
           app=root/'mobile/apps/orca'
           edit(app/'app.config.ts','io.github.angelohub.orcaslicer','io.github.orcamobilelc.slicer')
