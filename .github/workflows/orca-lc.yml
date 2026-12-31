@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# OrcaSlicer + angelo-hub/orcaslicer. Standalone builder for a dedicated repository.
+name: Orca LC iPhone
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: orca-lc-iphone
+  cancel-in-progress: false
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      rev: ${{ steps.version.outputs.rev }}
+      engine: ${{ steps.version.outputs.engine }}
+    steps:
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          engine=2.5.5
+          rev=3c88cf761ea11187b6b7fb48b2e0dd85ddf8a49a
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            tag=$(gh api repos/OrcaSlicer/OrcaSlicer/releases/latest --jq .tag_name)
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            engine=${tag#v}
+            [[ "$engine" != 2.5.5 ]] || exit 0
+            rev=$(gh api "repos/OrcaSlicer/OrcaSlicer/commits/$tag" --jq .sha)
+            prior=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=Orca-LC-$engine" --jq '.total_count')
+            [[ "$prior" == 0 ]] || exit 0
+          fi
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+  iphone:
+    needs: resolve
+    if: needs.resolve.outputs.rev != ''
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      ENGINE: ${{ needs.resolve.outputs.engine }}
+      REV: ${{ needs.resolve.outputs.rev }}
+      APP_VERSION: ${{ needs.resolve.outputs.engine }}
+      APP_BUILD_NUMBER: ${{ github.run_number }}
+      APP_VARIANT: production
+      EXPO_NO_TELEMETRY: '1'
+    steps:
+      - name: Fetch source snapshots
+        run: |
+          set -euo pipefail
+          snapshot() {
+            mkdir "$1"
+            curl --fail --location --retry 4 "https://codeload.github.com/$2/orcaslicer/tar.gz/$3" | tar -xz --strip-components=1 -C "$1"
+          }
+          snapshot mob angelo-hub 27e37d759cad2987abee6a76a63b47e1e26c177b
+          snapshot base OrcaSlicer 3880f2c58ec392ed2bd5938ab31c9c7c496c0eb2
+          snapshot new OrcaSlicer "$REV"
+      - name: Integrate iOS changes and prepare factory profiles
+        shell: python
+        run: |
+          # SPDX-License-Identifier: AGPL-3.0-or-later
+          # Run in a disposable directory with base, mob and new extracted from the pinned snapshots.
+          from pathlib import Path as P
+          import shutil,json,os,subprocess,re
+          root=P('new')
+          engine=os.getenv('ENGINE','2.5.5')
+          commit=os.getenv('REV','3c88cf761ea11187b6b7fb48b2e0dd85ddf8a49a')
+          assert re.fullmatch(r'\d+\.\d+\.\d+',engine) and re.fullmatch('[a-f0-9]{40}',commit)
+          assert f'SoftFever_VERSION "{engine}"' in (root/'version.inc').read_text()
+          assert P('mob/src/mobile/upstream-commit.txt').read_text().strip()=='3880f2c58ec392ed2bd5938ab31c9c7c496c0eb2'
+          def edit(p,old,new):
+           s=p.read_text()
+           if old not in s:raise RuntimeError(f'{p} missing {old[:45]}')
+           p.write_text(s.replace(old,new,1))
+          for a in P('mob').rglob('*'):
+           if not a.is_file():continue
+           p=a.relative_to('mob')
+           if p.parts[0] in ['.github','tests','docs','resources','.git'] or str(p).startswith('src/slic3r/plugin/'):continue
+           b,c=P('base')/p,root/p
+           if b.exists() and b.read_bytes()==a.read_bytes():continue
+           if str(p)=='deps/PNG/PNG.cmake':
+            edit(c,'-DPNG_PREFIX=prusaslicer_','-DPNG_ARM_NEON=off')
+            continue
+           if not b.exists() or (c.exists() and c.read_bytes()==b.read_bytes()):
+            c.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copy2(a,c)
+           elif c.exists():
+            args=['git','merge-file','-p']
+            if str(p) in ('CMakeLists.txt','deps/CMakeLists.txt','deps/OpenCV/OpenCV.cmake','src/libslic3r/CMakeLists.txt'):args+=['--ours']
+            c.write_bytes(subprocess.check_output([*args,a,b,c]))
+           else: raise RuntimeError(f'Upstream removed {p}')
+          (root/'src/mobile/upstream-commit.txt').write_text(commit+'\n')
+          app=root/'mobile/apps/orca'
+          edit(app/'app.config.ts','io.github.angelohub.orcaslicer','io.github.orcamobilelc.slicer')
+          edit(app/'app.config.ts',"'Orca Mobile',","'Orca LC',")
+          edit(app/'app.config.ts',": 'orcaslicer',",": 'orcalc',")
+          lib=app/'lib'
+          p=lib/'profiles.ts'
+          edit(p,"ref: 'main'",f"ref: '{commit}'")
+          edit(p,"'OrcaSlicer', 'resources'","'OrcaSlicer', 'resources-"+engine+"'")
+          edit(p,'export function ensureDirectories(): void {',"""
+          function bundled(v: string): boolean {
+            return v === 'Creality' || v === 'OrcaFilamentLibrary'
+          }
+          function seedProfiles(): void {
+            const dst = profilesDirectory()
+            const src = new Directory(Paths.bundle, 'LCProfiles')
+            for (const id of ['OrcaFilamentLibrary','Creality']) {
+              const index = new File(dst, id + '.json')
+              const dir = new Directory(dst, id)
+              if (index.exists && dir.exists) continue
+              // Dedicated, versioned factory resources. Never touch the user's data directory.
+              if (index.exists) index.delete()
+              if (dir.exists) dir.delete()
+              new Directory(src, id).copy(dir)
+              new File(src, id + '.json').copy(index)
+            }
+          }
+          export function ensureDirectories(): void {""")
+          edit(p,'\n}\n\n/** Vendor ids that have','\n  seedProfiles()\n}\n\n/** Vendor ids that have')
+          edit(p,'return list.length === 1', 'if (bundled(vendor)) return list.some(m => m.name === model)\n    return list.length === 1')
+          edit(p,'const vendors = await availableVendors(source)',"""const catalog = new File(Paths.bundle, 'LCProfiles', 'catalog.json')
+            if (catalog.exists) return JSON.parse(catalog.textSync()) as AvailablePrinter[]
+            const vendors = await availableVendors(source)""")
+          edit(p,'if (vendor !== ORCA_FILAMENT_LIBRARY)', 'if (bundled(vendor)) return\n  if (vendor !== ORCA_FILAMENT_LIBRARY)')
+          edit(p,'export function removeVendor(vendor: string): void {','export function removeVendor(vendor: string): void {\n  if (bundled(vendor)) return')
+          p=lib/'cloud/sync.ts'
+          edit(p,'report.pulled = pull.upserts.length',"""report.pulled = Math.max(0, pull.upserts.length - applied.unresolved.length)
+              if (report.unresolved.length) report.errors.push('Missing parent profiles: ' + report.unresolved.join(', '))
+              if (report.errors.length) return report""")
+          edit(p,"if (ctx === null || userId === '') return null","""await Promise.resolve() // let inflight be assigned before the early return
+              if (ctx === null || userId === '') {
+                store.setStatus('error', ctx === null ? 'Slicer not ready' : 'Sign in again')
+                return null
+              }""")
+          edit(p,'installed = true\n          break','installed = true')
+          edit(p,'for (const u of installable) {',"""const attempted = new Set<string>()
+                for (const u of installable) {
+                  if (u.vendorHint && attempted.has(u.vendorHint)) continue
+                  if (u.vendorHint) attempted.add(u.vendorHint)""")
+          # Force MMKV into this guest's Documents folder, independently of app groups.
+          p=lib/'storage.ts'
+          edit(p,'import { createMMKV }',"""import { Directory, Paths } from 'expo-file-system'
+          import { createMMKV }""")
+          edit(p,"export const storage = createMMKV({ id: 'orcaslicer' })","""const prefs = new Directory(Paths.document, 'OrcaSlicer', 'preferences')
+          if (!prefs.exists) prefs.create({intermediates:true})
+          export const storage = createMMKV({ id: 'orcaslicer', path: decodeURIComponent(prefs.uri.replace(/^file:\\/\\//, '')) })""")
+          res=root/'resources/profiles'
+          out=root/'LCProfiles'
+          out.mkdir()
+          catalog=[]
+          for path in sorted(res.glob('*.json')):
+           manifest=json.loads(path.read_text(encoding='utf-8-sig'))
+           for m in manifest.get('machine_model_list',[]):
+            catalog.append(dict(vendor=path.stem,vendorName=manifest.get('name',path.stem),model=m['name']))
+          for vendor in ['Creality','OrcaFilamentLibrary']:
+           shutil.copytree(res/vendor,out/vendor)
+           shutil.copy2(res/(vendor+'.json'),out)
+           manifest=json.loads((out/(vendor+'.json')).read_text())
+           for items in manifest.values():
+            if isinstance(items,list):
+             for item in items:
+              if isinstance(item,dict) and 'sub_path' in item:assert (out/vendor/item['sub_path']).is_file(),item
+          assert all(any(r['model']=='Creality Ender-3 S1 '+suffix for r in catalog) for suffix in ('Plus','Pro'))
+          (out/'catalog.json').write_text(json.dumps(sorted(catalog,key=lambda r:r['model'])))
+          print('Offline catalog',len(catalog),'models. Core',engine,commit)
+          p=lib/'cloud/sync.ts'
+          edit(p,"""    } finally {
+                inflight = null
+              }
+            })()""","""    }
+            })().finally(() => { inflight = null })""")
+          klipper={'machine_start_gcode': 'G90\nM83\nM140 S[bed_temperature_initial_layer_single]\nM104 S150\nM190 S[bed_temperature_initial_layer_single]\nG28\nG1 Z5 F300\nG1 X5 Y15 F3000\nM109 S[nozzle_temperature_initial_layer]\nG92 E0\nG1 Z0.28 F240\nG1 Y135 E9 F1200\nG1 X5.5 F3000\nG1 Y15 E9 F1200\nG92 E0\nG1 Z2 F300', 'machine_end_gcode': 'M400\nM83\nG1 E-0.8 F1800\nM104 S0\nM140 S0\nM107\n{if max_layer_z < printable_height - 5}\nG91\nG1 Z4 F300\nG90\nG1 X10 Y210 F3600\n{endif}\nM400\nM84', 'gcode_flavor': 'klipper', 'use_relative_e_distances': '1', 'machine_pause_gcode': 'PAUSE', 'emit_machine_limits_to_gcode': '0', 'retraction_length': ['0.8'], 'retraction_speed': ['30'], 'deretraction_speed': ['30'], 'max_layer_height': ['0.32'], 'machine_max_acceleration_e': ['5000', '5000'], 'machine_max_acceleration_extruding': ['5000', '5000'], 'machine_max_acceleration_retracting': ['1000', '1000'], 'machine_max_acceleration_x': ['5000', '5000'], 'machine_max_acceleration_y': ['5000', '5000'], 'machine_max_acceleration_z': ['100', '100'], 'machine_max_speed_e': ['60', '60'], 'machine_max_speed_x': ['300', '300'], 'machine_max_speed_y': ['300', '300'], 'machine_max_speed_z': ['10', '10'], 'machine_max_acceleration_travel': ['5000', '5000']}
+          index=out/'Creality.json'
+          manifest=json.loads(index.read_text())
+          # Keep the original presets for cloud inheritance. Add a separate Klipper variant.
+          target='Creality Ender-3 S1 Pro 0.4 nozzle'
+          entry=next(i for i in manifest['machine_list'] if i['name']==target)
+          profile=json.loads((out/'Creality'/entry['sub_path']).read_text())
+          profile.update(klipper)
+          profile.update(name='Creality Ender-3 S1 Pro Klipper LC 0.4 nozzle', setting_id='LcS1ProKlipper04')
+          path='machine/'+profile['name']+'.json'
+          (out/'Creality'/path).write_text(json.dumps(profile,indent=2))
+          manifest['machine_list'].append(dict(name=profile['name'],sub_path=path))
+          index.write_text(json.dumps(manifest,indent=2))
+      - name: Tools
+        run: |
+          xcodebuild -version
+          brew install ninja automake libtool texinfo ccache
+      - name: Prefetch Draco
+        working-directory: new
+        run: |
+          set -euo pipefail
+          recipe=deps/Draco/Draco.cmake
+          url=$(sed -nE 's/^ *URL +(https:[^ ]+).*/\1/p' "$recipe")
+          sha=$(sed -nE 's/^ *URL_HASH +SHA256=([0-9a-fA-F]+).*/\1/p' "$recipe")
+          dest="deps/DL_CACHE/Draco/$(basename "$url")"
+          if [ -f "$dest" ] && echo "$sha  $dest" | shasum -a 256 -c --status; then
+            echo "$dest already cached"
+            exit 0
+          fi
+          mkdir -p "$(dirname "$dest")"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL --http2 --retry 3 --retry-all-errors -o "$dest" "$url" &&
+              echo "$sha  $dest" | shasum -a 256 -c; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed; got $(wc -c < "$dest" 2>/dev/null || echo 0) bytes"
+            sleep $((attempt * 15))
+          done
+          rm -f "$dest"
+          echo "::error::Could not download $url intact" >&2
+          exit 1
+      - name: Build device core from this exact tree
+        working-directory: new
+        run: |
+          set -euo pipefail
+          ./scripts/build_ios_core.sh -d -r -a device
+          ./scripts/build_ios_core.sh -s -a device -x
+          dest=mobile/packages/orca-core/ios/OrcaCore.xcframework
+          cp -R build/ios-xcframework/OrcaCore.xcframework "$dest"
+          test -s "$dest/ios-arm64/libOrcaCore.a"
+          test "$(cat src/mobile/upstream-commit.txt)" = "$REV"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: new/mobile/package.json
+      - name: Install and prebuild
+        working-directory: new/mobile
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm i18n
+          cd apps/orca
+          npx expo prebuild -p ios --clean
+      - name: Build iOS release
+        working-directory: new/mobile/apps/orca
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace ios/OrcaSlicer.xcworkspace -scheme OrcaSlicer -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Embed offline profiles and sign for LiveContainer
+        working-directory: new/mobile/apps/orca
+        run: |
+          set -euo pipefail
+          app=build/dd/Build/Products/Release-iphoneos/OrcaSlicer.app
+          test -d "$app"
+          cp -R ../../../LCProfiles "$app/LCProfiles"
+          test -s "$app/LCProfiles/Creality.json"
+          echo "$ENGINE $REV" > "$app/Engine.txt"
+          # No widget extensions in the guest app.
+          rm -rf "$app/PlugIns"
+          if [ -d "$app/Frameworks" ]; then
+            find "$app/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -exec codesign --force --sign - {} \;
+          fi
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          mkdir -p build/Payload
+          cp -R "$app" build/Payload/
+          cd build
+          ipa="Orca-LC-$ENGINE.ipa"
+          zip -qry "$ipa" Payload
+          unzip -tq "$ipa"
+          shasum -a 256 "$ipa" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orca-LC-${{ env.ENGINE }}
+          if-no-files-found: error
+          path: |
+            new/mobile/apps/orca/build/*.ipa
+            new/mobile/apps/orca/build/SHA256SUMS
