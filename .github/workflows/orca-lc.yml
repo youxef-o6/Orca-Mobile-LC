@@ -2,6 +2,7 @@
 # OrcaSlicer + angelo-hub/orcaslicer. Standalone builder for a dedicated repository.
 name: Orca LC iPhone
 on:
+  public:
   workflow_dispatch:
   schedule:
     - cron: '21 6 * * 1'
@@ -248,7 +249,7 @@ jobs:
       - name: Tools
         run: |
           xcodebuild -version
-          brew install ninja automake libtool texinfo ccache
+          brew install ninja autoconf automake libtool texinfo ccache
       - name: Prefetch Draco
         working-directory: new
         run: |
